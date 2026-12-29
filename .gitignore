@@ -1,0 +1,13 @@
+# 공개 저장소에 올라가면 안 되는 것 (실제 기록·개인정보·비밀번호)
+*.csv
+*.xlsx
+*.pdf
+*.bin
+*.zip
+data_qr/
+.env*
+# 로컬 파일
+.claude/
+__pycache__/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,249 @@
+// 관리자 화면
+(function () {
+  const app = $("#app");
+  let role = "", tab = "patrol", places = [];
+  const show = (...kids) => app.replaceChildren(...[modeBanner(), ...kids].flat().filter(Boolean));
+  const daysAgo = (n) => ymd(Date.now() - n * 86400000);
+
+  // ---------- 로그인 ----------
+  function login(msg) {
+    const acc = h("select", {}, Object.entries(APP_CONFIG.accounts).map(([k, v]) => h("option", { value: k }, v.label)));
+    const pw = h("input", { type: "password", required: true, autocomplete: "current-password" });
+    const err = h("div", {}, msg && h("p", { class: "msg bad", role: "alert" }, msg));
+    const btn = h("button", { class: "btn" }, "로그인");
+    show(h("form", { class: "card", style: "max-width:420px;width:100%;margin:auto", onsubmit: async (e) => {
+      e.preventDefault(); btn.disabled = true;
+      try { role = await Store.signIn(acc.value, pw.value); home(); }
+      catch (x) { err.replaceChildren(h("p", { class: "msg bad", role: "alert" }, x.message)); btn.disabled = false; }
+    } }, h("h1", {}, "관리자 로그인"), h("label", { class: "f" }, "계정", acc),
+      h("label", { class: "f" }, "비밀번호", Store.demoHint && h("small", {}, Store.demoHint), pw), err, btn));
+  }
+
+  // ---------- 틀 ----------
+  const TABS = { patrol: ["순찰 기록", patrolTab], tbm: ["TBM 기록", tbmTab], place: ["장소 관리", placeTab], qr: ["QR 인쇄", qrTab], set: ["설정", setTab] };
+  let panel;
+  async function home() {
+    try { places = await Store.places(); } catch (e) { return handle(e, () => show(errorBox(e, home))); }
+    panel = h("div", { class: "stack", role: "tabpanel" });
+    const btns = Object.entries(TABS).filter(([k]) => k !== "set" || Store.canEdit(role)).map(([k, [name]]) =>
+      h("button", { type: "button", role: "tab", "aria-selected": String(k === tab), onclick: () => { tab = k; btns.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.k === k))); TABS[k][1](); }, "data-k": k }, name));
+    show(h("div", { class: "row no-print", style: "justify-content:space-between" }, h("h1", {}, "안전 기록 관리"),
+      h("button", { type: "button", class: "btn line small", onclick: async () => { await Store.signOut(); role = ""; login(); } }, "로그아웃")),
+      h("div", { class: "tabs", role: "tablist" }, btns), panel);
+    TABS[tab][1]();
+  }
+  function handle(e, other) {
+    if (e.code === "expired" || e.code === "42501") { role = ""; login(e.message); } else other();
+  }
+  // 늦게 도착한 응답이 다른 탭을 덮어쓰지 않게 합니다.
+  let ticket = 0;
+  async function fill(box, job) {
+    const mine = ++ticket;
+    box.replaceChildren(h("p", { class: "muted" }, "불러오는 중입니다…"));
+    try { const out = await job(); if (mine === ticket) box.replaceChildren(...[out].flat().filter(Boolean)); }
+    catch (e) { if (mine === ticket) handle(e, () => box.replaceChildren(errorBox(e, () => fill(box, job)))); }
+  }
+
+  // 엑셀에서 열리는 CSV. = + - @ 로 시작하는 값은 수식으로 실행되지 않게 막습니다.
+  function csv(name, head, rows) {
+    const cell = (v) => { let s = String(v ?? ""); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replaceAll('"', '""') + '"'; };
+    const url = URL.createObjectURL(new Blob(["\ufeff" + [head, ...rows].map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" }));
+    const a = h("a", { href: url, download: name }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  function range(run) {
+    const from = h("input", { type: "date", value: daysAgo(6) }), to = h("input", { type: "date", value: ymd() });
+    [from, to].forEach((x) => x.addEventListener("change", run));
+    return { from, to, ok: () => from.value && to.value && from.value <= to.value };
+  }
+  const badRange = () => h("p", { class: "msg bad" }, "시작일이 종료일보다 늦지 않게 골라 주세요.");
+  const table = (head, rows) => h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((x) => h("th", {}, x)))), h("tbody", {}, rows)));
+
+  // ---------- 순찰 ----------
+  function patrolTab() {
+    const today = h("div", { class: "today" }), out = h("div", { class: "stack" });
+    let rows = [];
+    const targets = places.filter((p) => p.patrol);
+    const names = [...new Set([...targets.map((p) => p.name)])];
+    const sel = h("select", { onchange: draw }, h("option", { value: "" }, "전체 장소"), names.map((n) => h("option", { value: n }, n)));
+    const res = h("select", { onchange: draw }, h("option", { value: "" }, "전체 결과"), Object.entries(RESULT).map(([k, v]) => h("option", { value: k }, v)));
+    const r = range(run);
+    const picked = () => rows.filter((x) => (!sel.value || x.placeName === sel.value) && (!res.value || x.result === res.value));
+    const badText = (x) => x.checks.filter((c) => c.ok === false).map((c) => c.t).join(", ");
+    const view = () => {
+      const list = picked();
+      return [h("p", { class: "muted" }, `${list.length}건`), list.length
+        ? table(["순찰 일시", "장소", "순찰자", "결과", "이상 항목·특이사항"], list.map((x) => h("tr", {}, h("td", { class: "n" }, fmtFull(x.at)), h("td", {}, x.placeName), h("td", {}, x.name),
+          h("td", {}, h("span", { class: "tag " + x.result }, RESULT[x.result])), h("td", {}, [badText(x), x.memo].filter(Boolean).join(" / ")))))
+        : h("p", { class: "empty" }, "이 기간에 순찰 기록이 없습니다.")];
+    };
+    function draw() { out.replaceChildren(...view()); }
+    function run() {
+      if (!r.ok()) { out.replaceChildren(badRange()); return; }
+      fill(out, async () => {
+        const [all, day] = await Promise.all([Store.patrols(r.from.value, r.to.value), Store.patrols(ymd(), ymd())]);
+        rows = all;
+        today.replaceChildren(...targets.filter((p) => p.active !== false).map((p) => {
+          const mine = day.filter((x) => x.place === p.code);
+          return h("div", { class: "card" }, h("span", {}, `${p.icon || ""} ${p.name}`), h("b", {}, mine.length ? `오늘 ${mine.length}회` : "오늘 기록 없음"),
+            h("span", { class: "muted" }, mine.length ? `마지막 ${fmtTime(mine[0].at)} ${mine[0].name}` : "아직 순찰하지 않았습니다"),
+            mine.some((x) => x.result === "bad") && h("span", { class: "tag bad", style: "justify-self:start" }, "이상 있음"));
+        }));
+        return view();
+      });
+    }
+    panel.replaceChildren(today, h("div", { class: "bar" }, h("label", { class: "f" }, "시작일", r.from), h("label", { class: "f" }, "종료일", r.to), h("label", { class: "f" }, "장소", sel), h("label", { class: "f" }, "결과", res),
+      h("button", { type: "button", class: "btn line small", onclick: () => csv(`순찰기록_${r.from.value}_${r.to.value}.csv`, ["순찰일시", "장소", "순찰자", "결과", "이상항목", "특이사항", "점검저장일시"],
+        picked().map((x) => [fmtFull(x.at), x.placeName, x.name, RESULT[x.result], badText(x), x.memo, x.finishedAt ? fmtFull(x.finishedAt) : ""])) }, "엑셀용 파일 받기")), out);
+    run();
+  }
+
+  // ---------- TBM ----------
+  const workNames = (ids) => (ids || []).map((id) => (TBM_WORKS.find((w) => w.id === id) || { name: id }).name).join(", ");
+  function tbmTab() {
+    const out = h("div", { class: "stack" });
+    let rows = [];
+    const r = range(run);
+    function run() {
+      if (!r.ok()) { out.replaceChildren(badRange()); return; }
+      fill(out, async () => {
+        rows = await Store.tbms(r.from.value, r.to.value);
+        if (!rows.length) return h("p", { class: "empty" }, "이 기간에 TBM 기록이 없습니다.");
+        return [h("p", { class: "muted" }, `${rows.length}건`), table(["실시 일시", "장소", "작업명", "업체", "리더", "인원", "중점 위험요인", ""], rows.map((x) => h("tr", {}, h("td", { class: "n" }, fmtFull(x.at)), h("td", {}, x.placeName), h("td", {}, x.title), h("td", {}, x.company), h("td", {}, x.leader), h("td", {}, x.headcount + "명"), h("td", {}, x.keyRisk),
+          h("td", {}, h("button", { type: "button", class: "btn line small", onclick: () => detail(x.id) }, "일지 보기")))))];
+      });
+    }
+    function detail(id) {
+      const box = h("div");
+      panel.replaceChildren(h("div", { class: "row no-print" }, h("button", { type: "button", class: "btn line small", onclick: tbmTab }, "목록으로"), h("button", { type: "button", class: "btn small", onclick: () => print() }, "인쇄·PDF 저장")), box);
+      fill(box, async () => { const t = await Store.tbm(id); return t ? tbmReport(t) : h("p", { class: "empty" }, "일지를 찾을 수 없습니다."); });
+    }
+    panel.replaceChildren(h("div", { class: "bar" }, h("label", { class: "f" }, "시작일", r.from), h("label", { class: "f" }, "종료일", r.to),
+      h("button", { type: "button", class: "btn line small", onclick: () => csv(`TBM기록_${r.from.value}_${r.to.value}.csv`, ["실시일시", "장소", "작업명", "업체", "리더", "참석인원", "작업종류", "중점위험요인"],
+        rows.map((x) => [fmtFull(x.at), x.placeName, x.title, x.company, x.leader, x.headcount, workNames(x.workTypes), x.keyRisk])) }, "엑셀용 파일 받기")), out);
+    run();
+  }
+
+  // ---------- 장소 ----------
+  function placeTab(msg) {
+    ticket++;
+    const edit = Store.canEdit(role);
+    panel.replaceChildren(...[
+      typeof msg === "string" && h("p", { class: "msg ok", role: "status" }, msg),
+      edit && h("div", { class: "row" }, h("button", { type: "button", class: "btn small", onclick: () => editor(null, false) }, "장소 추가"), h("button", { type: "button", class: "btn line small", onclick: () => editor(null, true) }, "공사 현장 추가")),
+      h("p", { class: "muted" }, "순찰 구역을 늘리려면 장소를 열어 ‘순찰 기록’을 켜세요. 이미 붙인 QR은 그대로 쓸 수 있습니다."),
+      table(["장소", "분류", "순찰", "TBM", "상태", ""], places.map((p) => h("tr", {}, h("td", {}, `${p.icon || ""} ${p.name}`, p.location && h("div", { class: "muted" }, p.location)), h("td", {}, p.category),
+        h("td", {}, p.patrol && h("span", { class: "tag ok" }, "켜짐")), h("td", {}, p.tbm && h("span", { class: "tag ok" }, "켜짐")), h("td", {}, p.active === false ? h("span", { class: "tag off" }, "사용 안 함") : "사용 중"),
+        h("td", {}, edit && h("button", { type: "button", class: "btn line small", "aria-label": p.name + " 수정", onclick: () => editor(p, false) }, "수정")))))].filter(Boolean));
+  }
+
+  function editor(src, site) {
+    const p = structuredClone(src || { name: "", icon: site ? "🚧" : "⚠️", category: site ? "공사 현장" : "시설·기계", location: "", access: site ? "작업 관계자 외 출입금지. 작업 시작 전 TBM을 진행하세요." : "관계자 외 출입금지.",
+      patrol: false, tbm: site, active: true, hazards: [], ppe: site ? ["안전모", "안전화"] : [], checks: [], emergency: ["작업을 멈추고 주변 사람을 대피시킵니다", "원내 응급 호출과 119 신고 후 안전관리자에게 알립니다"], basis: [], workTypes: site ? ["hospital"] : [],
+      sort: Math.max(0, ...places.map((x) => x.sort || 0)) + 10 });
+    const code = src ? src.code : (site ? "w-" : "p-") + Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("") + Date.now().toString(36).slice(-3);
+    const text = (label, key, attrs) => h("label", { class: "f" }, label, h("input", { type: "text", value: p[key] || "", maxlength: "200", ...attrs, oninput: (e) => { p[key] = e.target.value; } }));
+    const area = (label, key, hint) => { const t = h("textarea", { oninput: (e) => { p[key] = lines(e.target.value); } }); t.value = (p[key] || []).join("\n"); return h("label", { class: "f" }, label, h("small", {}, hint || "한 줄에 하나씩"), t); };
+    const check = (label, key) => h("label", { class: "c" }, h("input", { type: "checkbox", checked: !!p[key], onchange: (e) => { p[key] = e.target.checked; sync(); } }), label);
+    p.contact ||= { name: "", tel: "" };
+    p.hazards ||= []; p.workTypes ||= [];
+
+    const hzBox = h("div", { class: "stack" });
+    const drawHz = () => hzBox.replaceChildren(...p.hazards.map((z, i) => {
+      const prev = h("textarea", { oninput: (e) => { z.p = lines(e.target.value); } }); prev.value = (z.p || []).join("\n");
+      const desc = h("textarea", { style: "min-height:64px", oninput: (e) => { z.d = e.target.value; } }); desc.value = z.d || "";
+      return h("fieldset", {}, h("legend", {}, `위험요소 ${i + 1}`),
+        h("div", { class: "two" }, h("label", { class: "f" }, "이름", h("input", { type: "text", maxlength: "60", value: z.t, oninput: (e) => { z.t = e.target.value; } })),
+          h("label", { class: "f" }, "위험 정도", h("select", { onchange: (e) => { z.lv = e.target.value; } }, h("option", { value: "high", selected: z.lv === "high" }, "중대 (사망·중상 위험)"), h("option", { value: "mid", selected: z.lv !== "high" }, "주의 (부상·질병 위험)")))),
+        h("label", { class: "f" }, "설명", desc), h("label", { class: "f" }, "예방방법", h("small", {}, "한 줄에 하나씩"), prev),
+        h("button", { type: "button", class: "link", onclick: () => { p.hazards.splice(i, 1); drawHz(); } }, "이 위험요소 빼기"));
+    }));
+    drawHz();
+
+    const siteBox = h("fieldset", {}, h("legend", {}, "공사·작업 정보"),
+      h("div", { class: "two" }, text("업체명", "company"), text("시작일", "start", { type: "date" }), text("종료일", "end", { type: "date" })),
+      h("p", {}, h("b", {}, "진행하는 작업 종류 "), h("span", { class: "muted" }, "고른 작업의 위험요인이 QR 화면과 TBM에 자동으로 나옵니다.")),
+      h("div", { class: "two" }, TBM_WORKS.map((w) => h("label", { class: "c" }, h("input", { type: "checkbox", checked: p.workTypes.includes(w.id), onchange: (e) => { p.workTypes = e.target.checked ? [...p.workTypes, w.id] : p.workTypes.filter((x) => x !== w.id); } }), w.name))));
+    const checksBox = area("순찰 점검 항목", "checks", "한 줄에 하나씩. 순찰자가 정상/이상으로 표시합니다");
+    const sync = () => { siteBox.hidden = !p.tbm; checksBox.hidden = !p.patrol; };
+    const err = h("div"), btn = h("button", { class: "btn" }, "저장");
+    const cats = [...new Set(places.map((x) => x.category).filter(Boolean))];
+
+    panel.replaceChildren(h("form", { class: "stack", onsubmit: async (e) => {
+      e.preventDefault();
+      const bad = !p.name.trim() ? "장소 이름을 입력해 주세요." : p.hazards.some((z) => !z.t.trim()) ? "이름이 비어 있는 위험요소가 있습니다." : "";
+      if (bad) { err.replaceChildren(h("p", { class: "msg bad", role: "alert" }, bad)); return; }
+      btn.disabled = true;
+      const { code: _drop, ...data } = p;
+      if (!data.contact.tel.trim()) delete data.contact;
+      try { await Store.placeSave(code, { ...data, name: p.name.trim() }); places = await Store.places(); placeTab(`‘${p.name.trim()}’ 저장했습니다.` + (src ? "" : " QR 인쇄 탭에서 QR을 출력하세요.")); scrollTo(0, 0); }
+      catch (x) { handle(x, () => { err.replaceChildren(errorBox(x)); btn.disabled = false; }); }
+    } },
+      h("h2", {}, src ? p.name + " 수정" : site ? "공사 현장 추가" : "장소 추가"),
+      h("div", { class: "card" }, h("div", { class: "two" }, text("이름", "name", { maxlength: "40" }), text("위치", "location", { placeholder: "예) 본관 지하 1층" }), text("분류", "category", { list: "cats" }), text("아이콘(이모지)", "icon", { maxlength: "8" })),
+        h("datalist", { id: "cats" }, cats.map((c) => h("option", { value: c }))), text("출입 안내", "access"),
+        h("div", { class: "two" }, h("label", { class: "f" }, "담당 연락처 이름", h("input", { type: "text", value: p.contact.name, maxlength: "30", oninput: (e) => { p.contact.name = e.target.value; } })),
+          h("label", { class: "f" }, "전화·내선", h("input", { type: "tel", value: p.contact.tel, maxlength: "20", oninput: (e) => { p.contact.tel = e.target.value; } }))),
+        h("div", {}, check("순찰 기록 (QR을 스캔하면 순찰 시각을 남깁니다)", "patrol"), check("TBM 진행 (공사·작업 현장)", "tbm"), check("사용 중 (끄면 QR 화면과 목록에서 숨깁니다. 기록은 남습니다)", "active"))),
+      siteBox, h("h3", {}, "위험요소와 예방방법"), hzBox, h("button", { type: "button", class: "btn line", onclick: () => { p.hazards.push({ t: "", lv: "high", d: "", p: [] }); drawHz(); } }, "위험요소 추가"),
+      h("div", { class: "card" }, checksBox, area("필요한 보호구", "ppe"), area("사고가 났을 때 행동", "emergency", "순서대로 한 줄에 하나씩"), area("법적 근거", "basis")),
+      err, h("div", { class: "nav" }, h("button", { type: "button", class: "btn line", onclick: () => placeTab() }, "취소"), btn)));
+    sync(); scrollTo(0, 0);
+  }
+
+  // ---------- QR ----------
+  function qrTab() {
+    ticket++;
+    const base = (APP_CONFIG.publicUrl || new URL(".", location.href).href).replace(/\/?$/, "/");
+    const onlyHere = /^(file:|https?:\/\/(localhost|127\.|\[::1\]))/.test(base);
+    const live = places.filter((p) => p.active !== false);
+    const on = new Set(live.filter((p) => p.patrol).map((p) => p.code));
+    const out = h("div", { class: "labels" });
+    const count = h("span", { class: "muted" });
+    const size = h("select", { onchange: () => draw() }, h("option", { value: "" }, "A4 한 장에 4개"), h("option", { value: "big" }, "A4 한 장에 1개"));
+    const printBtn = h("button", { type: "button", class: "btn small", onclick: () => print() }, "인쇄");
+    function draw() {
+      const list = live.filter((p) => on.has(p.code));
+      out.className = "labels " + size.value;
+      count.textContent = `${list.length}곳 선택`;
+      printBtn.disabled = !list.length;
+      out.replaceChildren(...list.map((p) => {
+        // 실제 작업의 위험을 병원 공통 위험보다 앞에, 작업마다 하나씩 먼저 보여 줍니다.
+        const works = TBM_WORKS.filter((w) => (p.workTypes || []).includes(w.id)).sort((a, b) => (a.id === "hospital") - (b.id === "hospital"));
+        const high = (list) => (list || []).filter((z) => z.lv === "high");
+        const hz = [...new Set([...high(p.hazards), ...works.map((w) => high(w.hazards)[0]).filter(Boolean), ...works.flatMap((w) => high(w.hazards))])].slice(0, 3);
+        return h("div", { class: "label" }, h("div", { class: "hd" }, p.tbm ? "작업구역 안전안내" : "위험구역 안전안내", h("strong", {}, p.name), p.location && h("span", {}, p.location)),
+          qrSvg(`${base}place.html?c=${encodeURIComponent(p.code)}&s=1`),
+          hz.length > 0 && h("p", { class: "rk" }, hz.map((z) => z.t).join(" · ")),
+          h("p", { class: "gd" }, h("b", {}, "휴대폰 카메라로 스캔하세요"), h("br"), p.patrol ? "순찰 담당자는 스캔하면 순찰 시각이 기록됩니다" : p.tbm ? "작업 전 이 화면에서 TBM을 진행하세요" : "위험요소와 예방방법을 볼 수 있습니다", APP_CONFIG.orgName && h("br"), APP_CONFIG.orgName));
+      }));
+    }
+    const boxes = live.map((p) => h("label", { class: "c" }, h("input", { type: "checkbox", checked: on.has(p.code), onchange: (e) => { e.target.checked ? on.add(p.code) : on.delete(p.code); draw(); } }), p.name));
+    const all = (v) => { live.forEach((p) => (v ? on.add(p.code) : on.delete(p.code))); boxes.forEach((b) => { b.querySelector("input").checked = v; }); draw(); };
+    panel.replaceChildren(...[
+      onlyHere && h("div", { class: "msg bad no-print" }, h("p", {}, h("b", {}, "아직 붙이면 안 되는 QR입니다.")), h("p", {}, `지금 주소(${base})는 이 PC에서만 열립니다. 인터넷에 올린 주소의 관리자 화면에서 인쇄하세요.`)),
+      Store.mode === "demo" && !onlyHere && h("p", { class: "msg bad no-print" }, "시험 모드의 장소 목록입니다. 붙일 QR은 인터넷에 올린 주소의 관리자 화면에서 인쇄하세요."),
+      h("fieldset", { class: "no-print" }, h("legend", {}, "인쇄할 장소"), h("div", { class: "row" }, h("button", { type: "button", class: "btn line small", onclick: () => all(true) }, "모두 선택"), h("button", { type: "button", class: "btn line small", onclick: () => all(false) }, "모두 해제")), h("div", { class: "two" }, boxes)),
+      h("div", { class: "bar no-print" }, h("label", { class: "f" }, "크기", size), printBtn, count), out].filter(Boolean));
+    draw();
+  }
+
+  // ---------- 설정 ----------
+  function setTab() {
+    ticket++;
+    const code = h("input", { type: "text", required: true, minlength: "6", maxlength: "40", autocomplete: "off" });
+    const msg = h("div"), btn = h("button", { class: "btn" }, "순찰 코드 바꾸기");
+    panel.replaceChildren(h("form", { class: "card", style: "max-width:480px", onsubmit: async (e) => {
+      e.preventDefault(); btn.disabled = true;
+      try { await Store.patrolCodeSet(code.value); code.value = ""; msg.replaceChildren(h("p", { class: "msg ok", role: "status" }, "바꿨습니다. 순찰 담당자에게 새 코드를 알려 주세요.")); }
+      catch (x) { handle(x, () => msg.replaceChildren(errorBox(x))); }
+      btn.disabled = false;
+    } }, h("h2", {}, "순찰 코드"),
+      h("p", {}, "순찰 담당자가 휴대폰을 처음 등록할 때 입력하는 코드입니다. 담당자가 아닌 사람이 순찰 기록을 남기지 못하게 막습니다."),
+      h("p", { class: "muted" }, "바꾸면 모든 순찰 휴대폰에서 다음 스캔 때 새 코드를 한 번 입력해야 합니다."),
+      h("label", { class: "f" }, "새 순찰 코드", h("small", {}, "6자 이상"), code), msg, btn));
+  }
+
+  (async () => { role = await Store.role(); role ? home() : login(); })();
+})();
