@@ -21,7 +21,7 @@
       app.replaceChildren(...[
         modeBanner(),
         h("h1", {}, "어느 장소의 위험요소를 볼까요?"),
-        h("a", { class: "btn", href: "tbm.html" }, "공사·작업 TBM 시작하기"),
+        h("a", { class: "btn", href: "tbm.html" }, "공사·작업 TBM (진행·양식 받기)"),
         h("input", { type: "search", placeholder: "장소나 위험요소 검색 (예: 감전)", "aria-label": "장소 검색", oninput: (e) => draw(e.target.value.trim().toLowerCase()) }),
         box
       ].filter(Boolean));
