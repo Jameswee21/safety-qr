@@ -13,8 +13,7 @@
 --    TBM 등록                  : 누구나 (TBM 이 켜진 장소에 한해)
 --    순찰·TBM 기록 열람        : 마스터 · 안전보건 담당 · 시설팀장
 --    장소 수정, 순찰 코드 변경 : 마스터 · 안전보건 담당
---    TBM 기록 수정·삭제        : 마스터 (고치기 전 내용과 사유가 남고, 삭제한 기록도 DB에는 보관)
---    순찰 기록 수정·삭제       : 앱에서는 아무도 할 수 없음
+--    순찰·TBM 기록 수정·삭제   : 마스터 (고치기 전 내용과 사유가 남고, 삭제한 기록도 DB에는 보관)
 --    백업 계정(role=backup)    : 백업 함수로 열람만
 -- ============================================================================
 begin;
@@ -41,6 +40,9 @@ create table if not exists public.sp_patrols (
   finished_at  timestamptz
 );
 create index if not exists sp_patrols_at on public.sp_patrols (at desc);
+-- 수정·삭제 이력 [{at, action, reason, before}]. 삭제한 기록은 지우지 않고 deleted_at 만 채워 화면에서 숨깁니다.
+alter table public.sp_patrols add column if not exists history    jsonb not null default '[]';
+alter table public.sp_patrols add column if not exists deleted_at timestamptz;
 
 create table if not exists public.sp_tbms (
   id          uuid primary key default gen_random_uuid(),
@@ -55,7 +57,6 @@ create table if not exists public.sp_tbms (
   photo       text
 );
 create index if not exists sp_tbms_at on public.sp_tbms (at desc);
--- 수정·삭제 이력 [{at, action, reason, before}]. 삭제한 기록은 지우지 않고 deleted_at 만 채워 화면에서 숨깁니다.
 alter table public.sp_tbms add column if not exists history    jsonb not null default '[]';
 alter table public.sp_tbms add column if not exists deleted_at timestamptz;
 
@@ -77,6 +78,14 @@ create or replace function public.sp_role() returns text
 language sql stable set search_path = '' as $$
   select case when (auth.jwt() -> 'app_metadata' ->> 'role') in ('master','manager','safety_staff')
               then  auth.jwt() -> 'app_metadata' ->> 'role' else '' end
+$$;
+
+-- 화면에 보여 줄 수정 이력. 이전 값(before)은 내려주지 않고 항목 이름만 알려 줍니다.
+create or replace function public.sp_edits(p_history jsonb) returns jsonb
+language sql immutable set search_path = '' as $$
+  select coalesce(jsonb_agg(jsonb_build_object('at', e.v -> 'at', 'reason', e.v -> 'reason',
+           'fields', (select jsonb_agg(k) from jsonb_object_keys(e.v -> 'before') k)) order by e.o), '[]'::jsonb)
+  from   jsonb_array_elements(p_history) with ordinality e(v, o)
 $$;
 
 -- ---------- 장소 ----------
@@ -140,7 +149,7 @@ begin
 
   perform pg_advisory_xact_lock(hashtext(p_place || '/' || v_name));
   select * into v_row from public.sp_patrols t
-  where  t.place_code = p_place and t.name = v_name and t.at > now() - interval '10 minutes'
+  where  t.place_code = p_place and t.name = v_name and t.at > now() - interval '10 minutes' and t.deleted_at is null
   order  by t.at desc limit 1;
   if found then return public.sp_patrol_json(v_row) || '{"dup":true}'; end if;
 
@@ -162,6 +171,7 @@ begin
   update public.sp_patrols t
   set    result = p_result, checks = p_checks, memo = btrim(coalesce(p_memo, '')), finished_at = now()
   where  t.id = p_id and t.finished_at is null and t.at > now() - interval '2 hours'
+  and    t.result = 'scan' and t.deleted_at is null      -- 마스터가 먼저 고치거나 지운 기록은 덮어쓰지 않습니다
   returning * into v_row;
   if not found then raise exception '이미 저장했거나 2시간이 지난 순찰입니다. QR을 다시 스캔해 주세요'; end if;
   return public.sp_patrol_json(v_row);
@@ -171,10 +181,75 @@ create or replace function public.sp_patrol_list(p_from date, p_to date) returns
 language plpgsql stable security definer set search_path = '' as $$
 begin
   if public.sp_role() = '' then raise exception '로그인이 필요합니다' using errcode = '42501'; end if;
-  return (select coalesce(jsonb_agg(public.sp_patrol_json(t) order by t.at desc), '[]'::jsonb)
+  return (select coalesce(jsonb_agg(public.sp_patrol_json(t)
+                   || jsonb_build_object('rev', jsonb_array_length(t.history), 'edits', public.sp_edits(t.history)) order by t.at desc), '[]'::jsonb)
           from   public.sp_patrols t
-          where  t.at >= (p_from::timestamp at time zone 'Asia/Seoul')
+          where  t.deleted_at is null
+          and    t.at >= (p_from::timestamp at time zone 'Asia/Seoul')
           and    t.at <  ((p_to + 1)::timestamp at time zone 'Asia/Seoul'));
+end $$;
+
+-- 마스터의 수정. 순찰 시각과 장소는 바꿀 수 없고, 고치기 전 값이 이력에 남습니다.
+-- p = {name, result, memo, checks: [true|false|null, …]}. 점검 항목은 그대로 두고 표시만 바꿉니다.
+create or replace function public.sp_patrol_update(p_id uuid, p_rev int, p jsonb, p_reason text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_row    public.sp_patrols;
+  v_checks jsonb;
+  v_old    jsonb;
+  v_new    jsonb;
+  v_before jsonb;
+begin
+  if public.sp_role() <> 'master' then
+    raise exception '순찰 기록은 마스터만 수정할 수 있습니다' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_reason, ''))) not between 1 and 200 then raise exception '수정 사유를 1~200자로 입력해 주세요'; end if;
+  if jsonb_typeof(p) is distinct from 'object' then raise exception '수정할 내용이 없습니다'; end if;
+
+  select * into v_row from public.sp_patrols t where t.id = p_id and t.deleted_at is null for update;
+  if not found then raise exception '순찰 기록을 찾을 수 없습니다'; end if;
+  if p_rev is distinct from jsonb_array_length(v_row.history) then
+    raise exception '그사이 다른 곳에서 고친 기록입니다. 목록을 다시 열어 주세요';
+  end if;
+  if length(btrim(coalesce(p ->> 'name', ''))) not between 1 and 30 then raise exception '이름을 1~30자로 입력해 주세요'; end if;
+  if length(coalesce(p ->> 'memo', '')) > 1000 then raise exception '특이사항이 너무 깁니다'; end if;
+  if coalesce(p ->> 'result', '') not in ('ok','bad') and (p ->> 'result') is distinct from v_row.result then
+    raise exception '점검 결과를 선택해 주세요';
+  end if;
+  if jsonb_typeof(p -> 'checks') is distinct from 'array' or jsonb_array_length(p -> 'checks') <> jsonb_array_length(v_row.checks) then
+    raise exception '점검 항목이 원래 기록과 맞지 않습니다. 목록을 다시 열어 주세요';
+  end if;
+  select coalesce(jsonb_agg(e.v || jsonb_build_object('ok', (p -> 'checks' ->> (e.o - 1)::int)::boolean) order by e.o), '[]'::jsonb)
+  into   v_checks from jsonb_array_elements(v_row.checks) with ordinality e(v, o);
+  if p ->> 'result' <> 'bad' and exists (select from jsonb_array_elements(v_checks) c where c ->> 'ok' = 'false') then
+    raise exception '이상으로 표시한 항목이 있으면 결과도 이상이어야 합니다';
+  end if;
+
+  v_old := jsonb_build_object('name', v_row.name, 'result', v_row.result, 'memo', v_row.memo, 'checks', v_row.checks);
+  v_new := jsonb_build_object('name', btrim(p ->> 'name'), 'result', p ->> 'result', 'memo', btrim(coalesce(p ->> 'memo', '')), 'checks', v_checks);
+  select jsonb_object_agg(o.key, o.value) into v_before from jsonb_each(v_old) o where v_new -> o.key is distinct from o.value;
+  if v_before is null then raise exception '바뀐 내용이 없습니다'; end if;
+
+  update public.sp_patrols t
+  set    name = v_new ->> 'name', result = v_new ->> 'result', memo = v_new ->> 'memo', checks = v_checks,
+         history = t.history || jsonb_build_array(jsonb_build_object('at', now(), 'action', 'edit', 'reason', btrim(p_reason), 'before', v_before))
+  where  t.id = p_id;
+  return jsonb_build_object('id', p_id, 'rev', p_rev + 1);
+end $$;
+
+-- 마스터의 삭제. 화면에서만 사라지고 DB와 백업에는 남습니다.
+create or replace function public.sp_patrol_delete(p_id uuid, p_reason text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if public.sp_role() <> 'master' then
+    raise exception '순찰 기록은 마스터만 삭제할 수 있습니다' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_reason, ''))) not between 1 and 200 then raise exception '삭제 사유를 1~200자로 입력해 주세요'; end if;
+  update public.sp_patrols t
+  set    deleted_at = now(),
+         history = t.history || jsonb_build_array(jsonb_build_object('at', now(), 'action', 'delete', 'reason', btrim(p_reason)))
+  where  t.id = p_id and t.deleted_at is null;
+  if not found then raise exception '순찰 기록을 찾을 수 없습니다'; end if;
 end $$;
 
 -- 순찰 코드 변경. 바꾸면 모든 휴대폰에서 새 코드를 한 번 다시 입력해야 합니다.
@@ -250,9 +325,7 @@ begin
   if public.sp_role() = '' then raise exception '로그인이 필요합니다' using errcode = '42501'; end if;
   return (select t.data || jsonb_build_object('id', t.id, 'at', t.at, 'placeName', t.place_name, 'photo', t.photo,
             'rev', jsonb_array_length(t.history),
-            'edits', (select coalesce(jsonb_agg(jsonb_build_object('at', e.v -> 'at', 'reason', e.v -> 'reason',
-                               'fields', (select jsonb_agg(k) from jsonb_object_keys(e.v -> 'before') k)) order by e.o), '[]'::jsonb)
-                      from jsonb_array_elements(t.history) with ordinality e(v, o)))
+            'edits', public.sp_edits(t.history))
           from public.sp_tbms t where t.id = p_id and t.deleted_at is null);
 end $$;
 
@@ -402,7 +475,8 @@ end $$;
 
 -- 실행 권한: 필요한 함수만 엽니다.
 revoke execute on function
-  public.sp_role(), public.sp_place_list(), public.sp_place_save(text, jsonb),
+  public.sp_role(), public.sp_edits(jsonb), public.sp_place_list(), public.sp_place_save(text, jsonb),
+  public.sp_patrol_update(uuid, int, jsonb, text), public.sp_patrol_delete(uuid, text),
   public.sp_patrol_json(public.sp_patrols), public.sp_patrol_add(text, text, text),
   public.sp_patrol_finish(uuid, text, jsonb, text), public.sp_patrol_list(date, date),
   public.sp_patrol_code_set(text), public.sp_tbm_add(jsonb, text),
@@ -416,6 +490,7 @@ grant execute on function
 to anon, authenticated;
 grant execute on function
   public.sp_place_save(text, jsonb), public.sp_patrol_list(date, date), public.sp_patrol_code_set(text),
+  public.sp_patrol_update(uuid, int, jsonb, text), public.sp_patrol_delete(uuid, text),
   public.sp_tbm_list(date, date), public.sp_tbm_get(uuid),
   public.sp_tbm_update(uuid, int, jsonb, text), public.sp_tbm_delete(uuid, text),
   public.sp_backup(text, int, int), public.sp_backup_photo(uuid)
@@ -436,6 +511,6 @@ select '로그인 없이 쓰는 함수 5개', case when count(*) = 5 then '정�
 from   pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where  n.nspname = 'public' and p.proname like 'sp\_%' and has_function_privilege('anon', p.oid, 'execute')
 union all
-select '로그인 후 쓰는 함수 14개', case when count(*) = 14 then '정상' else '확인 필요' end
+select '로그인 후 쓰는 함수 16개', case when count(*) = 16 then '정상' else '확인 필요' end
 from   pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where  n.nspname = 'public' and p.proname like 'sp\_%' and has_function_privilege('authenticated', p.oid, 'execute');

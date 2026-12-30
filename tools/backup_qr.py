@@ -100,7 +100,7 @@ def run(a, b, log):
     if missing:
         warn.append(f"TBM 사진 {len(missing)}장을 내려받지 못했습니다.")
 
-    # 앱에서 삭제한 TBM 도 DB 에는 deleted_at 을 채워 남기므로, 한 건이라도 줄면 알립니다.
+    # 앱에서 삭제한 기록도 DB 에는 deleted_at 을 채워 남기므로, 한 건이라도 줄면 알립니다.
     counts, best = {t: len(r) for t, r in data.items()}, {}
     for s in b.list_snaps(a.local):
         sm = b.load_summary(a.local, s) or {}

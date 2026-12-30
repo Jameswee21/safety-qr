@@ -124,6 +124,8 @@ table { border-collapse: collapse; width: 100%; font-size: 15px; }
 th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { background: #eaeff2; white-space: nowrap; }
 td.n { white-space: nowrap; font-variant-numeric: tabular-nums; }
+td.w { overflow-wrap: break-word; }   /* 이름·장소가 글자 중간에서 끊기지 않게 */
+td .btn { white-space: nowrap; }
 tbody tr:last-child td { border-bottom: 0; }
 .today { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
 .today .card { gap: 4px; align-content: start; }

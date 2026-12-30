@@ -44,7 +44,7 @@
       const p = this._places().find((x) => x.code === place && x.patrol && x.active !== false);
       if (!p) throw fail("순찰 대상 장소가 아닙니다");
       const list = read("sp_patrols", []);
-      const dup = list.find((x) => x.place === place && x.name === name && Date.now() - Date.parse(x.at) < 600000);
+      const dup = list.find((x) => !x.deletedAt && x.place === place && x.name === name && Date.now() - Date.parse(x.at) < 600000);
       if (dup) return { ...dup, dup: true };
       const row = { id: crypto.randomUUID(), at: new Date().toISOString(), place, placeName: p.name, name, result: "scan", checks: [], memo: "", finishedAt: null };
       write("sp_patrols", [row, ...list]);
@@ -52,13 +52,13 @@
     },
     async patrolFinish(id, result, checks, memo) {
       const list = read("sp_patrols", []);
-      const row = list.find((x) => x.id === id && !x.finishedAt);
+      const row = list.find((x) => x.id === id && !x.finishedAt && x.result === "scan" && !x.deletedAt);
       if (!row) throw fail("이미 저장한 순찰입니다. QR을 다시 스캔해 주세요");
       Object.assign(row, { result, checks, memo, finishedAt: new Date().toISOString() });
       write("sp_patrols", list);
       return row;
     },
-    async patrols(from, to) { return read("sp_patrols", []).filter(between(from, to)).sort(newest); },
+    async patrols(from, to) { return read("sp_patrols", []).filter((x) => !x.deletedAt).filter(between(from, to)).sort(newest).map(this._withLog); },
     async patrolCodeSet(code) {
       if (code.length < 6) throw fail("순찰 코드는 6자 이상이어야 합니다");
       write("sp_code", code);
@@ -70,34 +70,51 @@
       return { id: row.id, at: row.at, placeName: row.placeName };
     },
     async tbms(from, to) { return read("sp_tbms", []).filter((x) => !x.deletedAt).filter(between(from, to)).sort(newest); },
-    async tbm(id) {
-      const t = read("sp_tbms", []).find((x) => x.id === id && !x.deletedAt);
-      if (!t) return null;
+    async tbm(id) { const t = read("sp_tbms", []).find((x) => x.id === id && !x.deletedAt); return t ? this._withLog(t) : null; },
+    // 마스터의 수정·삭제. change 가 기록을 바꾸고 { action, before } 를 돌려주면 이력에 남깁니다.
+    _withLog(t) {
       const log = t.history || [];
       return { ...t, rev: log.length, edits: log.map((e) => ({ at: e.at, reason: e.reason, fields: Object.keys(e.before || {}) })) };
     },
-    async _tbmChange(id, reason, change) {
-      if (await this.role() !== "master") throw fail("TBM 기록은 마스터만 고칠 수 있습니다", "42501");
+    async _change(key, id, reason, change) {
+      if (await this.role() !== "master") throw fail("기록은 마스터만 고칠 수 있습니다", "42501");
       if (!reason.trim()) throw fail("사유를 입력해 주세요");
-      const list = read("sp_tbms", []), t = list.find((x) => x.id === id && !x.deletedAt);
-      if (!t) throw fail("TBM 기록을 찾을 수 없습니다");
+      const list = read(key, []), t = list.find((x) => x.id === id && !x.deletedAt);
+      if (!t) throw fail("기록을 찾을 수 없습니다");
       const entry = change(t);
       t.history = [...(t.history || []), { at: new Date().toISOString(), reason: reason.trim(), ...entry }];
-      write("sp_tbms", list);
+      write(key, list);
     },
+    _sameRev(t, rev) { if (rev !== (t.history || []).length) throw fail("그사이 다른 곳에서 고친 기록입니다. 다시 열어 주세요"); },
+    _before(t, next) {
+      const keys = Object.keys(next).filter((k) => JSON.stringify(t[k] ?? "") !== JSON.stringify(next[k]));
+      if (!keys.length) throw fail("바뀐 내용이 없습니다");
+      return Object.fromEntries(keys.map((k) => [k, t[k] ?? null]));
+    },
+    _drop: (t) => { t.deletedAt = new Date().toISOString(); return { action: "delete" }; },
+    async patrolUpdate(id, rev, p, reason) {
+      await this._change("sp_patrols", id, reason, (t) => {
+        this._sameRev(t, rev);
+        const next = { ...p, checks: t.checks.map((c, i) => ({ ...c, ok: p.checks[i] })) };
+        if (next.result !== "bad" && next.checks.some((c) => c.ok === false)) throw fail("이상으로 표시한 항목이 있으면 결과도 이상이어야 합니다");
+        const before = this._before(t, next);
+        Object.assign(t, next);
+        return { action: "edit", before };
+      });
+    },
+    async patrolDelete(id, reason) { await this._change("sp_patrols", id, reason, this._drop); },
     async tbmUpdate(id, rev, p, reason) {
-      await this._tbmChange(id, reason, (t) => {
-        if (rev !== (t.history || []).length) throw fail("그사이 다른 곳에서 고친 기록입니다. 일지를 다시 열어 주세요");
+      await this._change("sp_tbms", id, reason, (t) => {
+        this._sameRev(t, rev);
         const next = { ...p, attendees: p.attendees.map((a) => ({ ...t.attendees[a.i], name: a.name })) };
         for (const k of ["ppe", "checks"]) next[k] = (t[k] || []).map((c, i) => ({ ...c, ok: p[k][i] }));
-        const before = Object.fromEntries(Object.keys(next).filter((k) => JSON.stringify(t[k] ?? "") !== JSON.stringify(next[k])).map((k) => [k, t[k] ?? null]));
-        if (!Object.keys(before).length) throw fail("바뀐 내용이 없습니다");
+        const before = this._before(t, next);
         if (before.place) { before.placeName = t.placeName; next.placeName = this._places().find((x) => x.code === p.place).name; }
         Object.assign(t, next, { headcount: next.attendees.length });
         return { action: "edit", before };
       });
     },
-    async tbmDelete(id, reason) { await this._tbmChange(id, reason, (t) => { t.deletedAt = new Date().toISOString(); return { action: "delete" }; }); }
+    async tbmDelete(id, reason) { await this._change("sp_tbms", id, reason, this._drop); }
   };
 
   // ---------- 운영 모드 ----------
@@ -164,6 +181,8 @@
     patrolAdd(place, name, code) { return this._rpc("sp_patrol_add", { p_place: place, p_name: name, p_code: code }); },
     patrolFinish(id, result, checks, memo) { return this._rpc("sp_patrol_finish", { p_id: id, p_result: result, p_checks: checks, p_memo: memo }); },
     patrols(from, to) { return this._rpc("sp_patrol_list", { p_from: from, p_to: to }); },
+    patrolUpdate(id, rev, p, reason) { return this._rpc("sp_patrol_update", { p_id: id, p_rev: rev, p, p_reason: reason }); },
+    patrolDelete(id, reason) { return this._rpc("sp_patrol_delete", { p_id: id, p_reason: reason }); },
     patrolCodeSet(code) { return this._rpc("sp_patrol_code_set", { p_new: code }); },
     tbmAdd(data, photo) { return this._rpc("sp_tbm_add", { p: data, p_photo: photo }); },
     tbms(from, to) { return this._rpc("sp_tbm_list", { p_from: from, p_to: to }); },
@@ -180,5 +199,5 @@
   const demo = (sessionStorage.getItem("sp_demo") ?? (local ? "1" : "0")) === "1";
   window.Store = !demo && CFG.supabaseUrl && CFG.supabaseAnonKey ? Live : Demo;
   Store.canEdit = (role) => EDITORS.includes(role);
-  Store.canFixTbm = (role) => role === "master";   // 화면 표시용. 실제 권한은 DB 함수가 확인합니다
+  Store.canFix = (role) => role === "master";   // 화면 표시용. 실제 권한은 DB 함수가 확인합니다
 })();

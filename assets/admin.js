@@ -61,26 +61,34 @@
   const table = (head, rows) => h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((x) => h("th", {}, x)))), h("tbody", {}, rows)));
 
   // ---------- 순찰 ----------
-  function patrolTab() {
+  let patrolKeep = {};   // 수정·삭제하고 돌아와도 고른 조건을 유지합니다
+  const PFIELD = { name: "순찰자", result: "결과", checks: "점검 항목", memo: "특이사항" };
+  const patrolLog = (x) => (x.edits || []).map((e) => `${fmtFull(e.at)} 마스터 수정 (${(e.fields || []).map((k) => PFIELD[k]).filter(Boolean).join(", ")}) - 사유: ${e.reason}`);
+  function patrolTab(msg) {
     const today = h("div", { class: "today" }), out = h("div", { class: "stack" });
     let rows = [];
     const targets = places.filter((p) => p.patrol);
     const names = [...new Set([...targets.map((p) => p.name)])];
     const sel = h("select", { onchange: draw }, h("option", { value: "" }, "전체 장소"), names.map((n) => h("option", { value: n }, n)));
     const res = h("select", { onchange: draw }, h("option", { value: "" }, "전체 결과"), Object.entries(RESULT).map(([k, v]) => h("option", { value: k }, v)));
-    const r = range(run);
+    const r = range(run), fix = Store.canFix(role);
+    if (patrolKeep.from) { r.from.value = patrolKeep.from; r.to.value = patrolKeep.to; sel.value = patrolKeep.place; res.value = patrolKeep.result; }
+    const remember = () => { patrolKeep = { from: r.from.value, to: r.to.value, place: sel.value, result: res.value }; };
     const picked = () => rows.filter((x) => (!sel.value || x.placeName === sel.value) && (!res.value || x.result === res.value));
     const badText = (x) => x.checks.filter((c) => c.ok === false).map((c) => c.t).join(", ");
     const view = () => {
       const list = picked();
       return [h("p", { class: "muted" }, `${list.length}건`), list.length
-        ? table(["순찰 일시", "장소", "순찰자", "결과", "이상 항목·특이사항"], list.map((x) => h("tr", {}, h("td", { class: "n" }, fmtFull(x.at)), h("td", {}, x.placeName), h("td", {}, x.name),
-          h("td", {}, h("span", { class: "tag " + x.result }, RESULT[x.result])), h("td", {}, [badText(x), x.memo].filter(Boolean).join(" / ")))))
+        ? table(["순찰 일시", "장소", "순찰자", "결과", "이상 항목·특이사항", fix && ""].filter((v) => v !== false), list.map((x) => h("tr", {}, h("td", { class: "n" }, fmtFull(x.at)), h("td", { class: "w" }, x.placeName), h("td", { class: "w" }, x.name),
+          h("td", {}, h("span", { class: "tag " + x.result }, RESULT[x.result])), h("td", {}, [badText(x), x.memo].filter(Boolean).join(" / "), patrolLog(x).map((s) => h("div", { class: "muted" }, s))),
+          fix && h("td", {}, h("div", { class: "row", style: "flex-wrap:nowrap" }, h("button", { type: "button", class: "btn line small", onclick: () => patrolEdit(x) }, "수정"),
+            h("button", { type: "button", class: "btn red small", onclick: () => patrolRemove(x) }, "삭제"))))))
         : h("p", { class: "empty" }, "이 기간에 순찰 기록이 없습니다.")];
     };
-    function draw() { out.replaceChildren(...view()); }
+    function draw() { remember(); out.replaceChildren(...view()); }
     function run() {
       if (!r.ok()) { out.replaceChildren(badRange()); return; }
+      remember();
       fill(out, async () => {
         const [all, day] = await Promise.all([Store.patrols(r.from.value, r.to.value), Store.patrols(ymd(), ymd())]);
         rows = all;
@@ -93,10 +101,39 @@
         return view();
       });
     }
-    panel.replaceChildren(today, h("div", { class: "bar" }, h("label", { class: "f" }, "시작일", r.from), h("label", { class: "f" }, "종료일", r.to), h("label", { class: "f" }, "장소", sel), h("label", { class: "f" }, "결과", res),
-      h("button", { type: "button", class: "btn line small", onclick: () => csv(`순찰기록_${r.from.value}_${r.to.value}.csv`, ["순찰일시", "장소", "순찰자", "결과", "이상항목", "특이사항", "점검저장일시"],
-        picked().map((x) => [fmtFull(x.at), x.placeName, x.name, RESULT[x.result], badText(x), x.memo, x.finishedAt ? fmtFull(x.finishedAt) : ""])) }, "엑셀용 파일 받기")), out);
+    panel.replaceChildren(...[typeof msg === "string" && h("p", { class: "msg ok", role: "status" }, msg), today, h("div", { class: "bar" }, h("label", { class: "f" }, "시작일", r.from), h("label", { class: "f" }, "종료일", r.to), h("label", { class: "f" }, "장소", sel), h("label", { class: "f" }, "결과", res),
+      h("button", { type: "button", class: "btn line small", onclick: () => csv(`순찰기록_${r.from.value}_${r.to.value}.csv`, ["순찰일시", "장소", "순찰자", "결과", "이상항목", "특이사항", "점검저장일시", "수정이력"],
+        picked().map((x) => [fmtFull(x.at), x.placeName, x.name, RESULT[x.result], badText(x), x.memo, x.finishedAt ? fmtFull(x.finishedAt) : "", patrolLog(x).join(" / ")])) }, "엑셀용 파일 받기")), out].filter(Boolean));
     run();
+  }
+
+  const patrolHead = (x) => h("p", {}, h("b", {}, `${x.placeName} / ${x.name}`), h("span", { class: "muted", style: "display:block" }, fmtFull(x.at)));
+  function patrolRemove(x) {
+    reasonForm(() => patrolTab(), "순찰 기록 삭제", h("div", { class: "card" }, patrolHead(x),
+      h("p", { class: "msg bad" }, "삭제하면 목록에서 사라지고, 이 화면에서는 되돌릴 수 없습니다. 원본은 증빙을 위해 DB와 백업에 남습니다.")),
+      "삭제", "red", "예) 시험 삼아 스캔함", async (why) => { await Store.patrolDelete(x.id, why); patrolTab(`${x.placeName} / ${x.name} 순찰 기록을 삭제했습니다.`); });
+  }
+
+  function patrolEdit(x) {
+    const p = { name: x.name, result: x.result, memo: x.memo || "", checks: x.checks.map((c) => c.ok) };
+    const name = h("input", { type: "text", value: p.name, maxlength: "30", oninput: (e) => { p.name = e.target.value; } });
+    const memo = h("textarea", { maxlength: "1000", oninput: (e) => { p.memo = e.target.value; } }); memo.value = p.memo;
+    const result = h("select", { onchange: (e) => { p.result = e.target.value; } }, Object.entries(RESULT).filter(([k]) => k !== "scan" || x.result === "scan").map(([k, v]) => h("option", { value: k, selected: k === p.result }, v)));
+    const mark = (i, v, label, cls) => h("label", { class: cls }, h("input", { type: "radio", name: "c" + i, checked: p.checks[i] === v, onchange: () => {
+      p.checks[i] = v;   // 항목을 바꾸면 결과도 순찰 화면과 같은 규칙으로 맞춥니다
+      p.result = p.checks.includes(false) ? "bad" : "ok"; result.value = p.result;
+    } }), label);
+    reasonForm(() => patrolTab(), "순찰 기록 수정", [
+      h("p", { class: "msg info" }, "순찰 일시와 장소는 QR을 스캔한 증거라 고칠 수 없습니다. 고치기 전 내용은 DB에 남고, 수정 일시와 사유가 목록에 표시됩니다."),
+      h("div", { class: "card" }, patrolHead(x), h("div", { class: "two" }, h("label", { class: "f" }, "순찰자", name), h("label", { class: "f" }, "결과", result)),
+        x.checks.length > 0 && h("div", {}, x.checks.map((c, i) => h("div", { class: "chk", role: "radiogroup", "aria-label": c.t }, h("span", {}, c.t), h("span", { class: "seg" }, mark(i, true, "정상", ""), mark(i, false, "이상", "no"))))),
+        h("label", { class: "f" }, "특이사항", memo))],
+      "수정 저장", "", "예) 순찰자 이름 오타 수정", async (why) => {
+        if (!p.name.trim()) throw new Error("순찰자 이름을 입력해 주세요.");
+        if (p.result !== "bad" && p.checks.includes(false)) throw new Error("이상으로 표시한 항목이 있으면 결과도 ‘이상’이어야 합니다.");
+        await Store.patrolUpdate(x.id, x.rev, { ...p, name: p.name.trim(), memo: p.memo.trim() }, why);
+        patrolTab("수정했습니다.");
+      });
   }
 
   // ---------- TBM ----------
@@ -130,7 +167,7 @@
     fill(box, async () => {
       const t = await Store.tbm(id);
       if (!t) return h("p", { class: "empty" }, "일지를 찾을 수 없습니다.");
-      if (Store.canFixTbm(role)) tools.replaceChildren(h("button", { type: "button", class: "btn line small", onclick: () => tbmEdit(t) }, "수정"),
+      if (Store.canFix(role)) tools.replaceChildren(h("button", { type: "button", class: "btn line small", onclick: () => tbmEdit(t) }, "수정"),
         h("button", { type: "button", class: "btn red small", onclick: () => tbmRemove(t) }, "삭제"));
       return tbmReport(t);
     });
@@ -138,7 +175,7 @@
   }
 
   // 수정·삭제 공통: 사유를 받고 저장합니다. 마스터에게만 버튼이 보이고 DB에서도 다시 확인합니다.
-  function reasonForm(t, title, body, label, cls, hint, job) {
+  function reasonForm(back, title, body, label, cls, hint, job) {
     ticket++;
     const reason = h("input", { type: "text", maxlength: "200", placeholder: hint });
     const err = h("div"), btn = h("button", { class: "btn " + cls }, label);
@@ -149,12 +186,12 @@
       try { await job(reason.value.trim()); scrollTo(0, 0); }
       catch (x) { handle(x, () => { err.replaceChildren(errorBox(x)); btn.disabled = false; }); }
     } }, h("h2", {}, title), body, h("div", { class: "card" }, h("label", { class: "f" }, "사유", h("small", {}, "이력에 남습니다"), reason)), err,
-      h("div", { class: "nav" }, h("button", { type: "button", class: "btn line", onclick: () => detail(t.id) }, "취소"), btn)));
+      h("div", { class: "nav" }, h("button", { type: "button", class: "btn line", onclick: back }, "취소"), btn)));
     scrollTo(0, 0);
   }
 
   function tbmRemove(t) {
-    reasonForm(t, "TBM 기록 삭제", h("div", { class: "card" },
+    reasonForm(() => detail(t.id), "TBM 기록 삭제", h("div", { class: "card" },
       h("p", {}, h("b", {}, t.title), h("span", { class: "muted", style: "display:block" }, `${fmtFull(t.at)} / ${t.placeName} / 참석자 ${t.attendees.length}명`)),
       h("p", { class: "msg bad" }, "삭제하면 목록과 일지에서 사라지고, 이 화면에서는 되돌릴 수 없습니다. 원본은 증빙을 위해 DB와 백업에 남습니다.")),
       "삭제", "red", "예) 시험 삼아 등록함", async (why) => { await Store.tbmDelete(t.id, why); tbmTab(`‘${t.title}’ 기록을 삭제했습니다.`); });
@@ -175,7 +212,7 @@
       h("input", { type: "text", value: a.name, maxlength: "30", "aria-label": "참석자 이름", oninput: (e) => { a.name = e.target.value; } }), sigSvg(t.attendees[a.i].sig),
       h("button", { type: "button", class: "link", disabled: p.attendees.length < 2, "aria-label": a.name + " 빼기", onclick: () => { p.attendees = p.attendees.filter((x) => x !== a); drawPeople(); } }, "빼기"))));
     drawPeople();
-    reasonForm(t, "TBM 기록 수정", [
+    reasonForm(() => detail(t.id), "TBM 기록 수정", [
       h("p", { class: "msg info" }, "실시 일시, 작업 종류, 위험요인과 대책, 서명, 사진은 당시 기록이라 고칠 수 없습니다. 고치기 전 내용은 DB에 남고, 수정 일시와 사유가 일지에 표시됩니다."),
       h("div", { class: "card" }, h("div", { class: "two" }, text("작업명", "title", 100), pick("장소", "place", [[t.place, t.placeName], ...sites]), text("업체 또는 부서", "company", 60), text("TBM 리더", "leader", 30), pick("중점 위험요인", "keyRisk", risks)),
         area("작업 내용", "work"), area("건의·특이사항", "note")),
