@@ -69,8 +69,35 @@
       write("sp_tbms", [row, ...read("sp_tbms", [])]);
       return { id: row.id, at: row.at, placeName: row.placeName };
     },
-    async tbms(from, to) { return read("sp_tbms", []).filter(between(from, to)).sort(newest); },
-    async tbm(id) { return read("sp_tbms", []).find((x) => x.id === id) || null; }
+    async tbms(from, to) { return read("sp_tbms", []).filter((x) => !x.deletedAt).filter(between(from, to)).sort(newest); },
+    async tbm(id) {
+      const t = read("sp_tbms", []).find((x) => x.id === id && !x.deletedAt);
+      if (!t) return null;
+      const log = t.history || [];
+      return { ...t, rev: log.length, edits: log.map((e) => ({ at: e.at, reason: e.reason, fields: Object.keys(e.before || {}) })) };
+    },
+    async _tbmChange(id, reason, change) {
+      if (await this.role() !== "master") throw fail("TBM 기록은 마스터만 고칠 수 있습니다", "42501");
+      if (!reason.trim()) throw fail("사유를 입력해 주세요");
+      const list = read("sp_tbms", []), t = list.find((x) => x.id === id && !x.deletedAt);
+      if (!t) throw fail("TBM 기록을 찾을 수 없습니다");
+      const entry = change(t);
+      t.history = [...(t.history || []), { at: new Date().toISOString(), reason: reason.trim(), ...entry }];
+      write("sp_tbms", list);
+    },
+    async tbmUpdate(id, rev, p, reason) {
+      await this._tbmChange(id, reason, (t) => {
+        if (rev !== (t.history || []).length) throw fail("그사이 다른 곳에서 고친 기록입니다. 일지를 다시 열어 주세요");
+        const next = { ...p, attendees: p.attendees.map((a) => ({ ...t.attendees[a.i], name: a.name })) };
+        for (const k of ["ppe", "checks"]) next[k] = (t[k] || []).map((c, i) => ({ ...c, ok: p[k][i] }));
+        const before = Object.fromEntries(Object.keys(next).filter((k) => JSON.stringify(t[k] ?? "") !== JSON.stringify(next[k])).map((k) => [k, t[k] ?? null]));
+        if (!Object.keys(before).length) throw fail("바뀐 내용이 없습니다");
+        if (before.place) { before.placeName = t.placeName; next.placeName = this._places().find((x) => x.code === p.place).name; }
+        Object.assign(t, next, { headcount: next.attendees.length });
+        return { action: "edit", before };
+      });
+    },
+    async tbmDelete(id, reason) { await this._tbmChange(id, reason, (t) => { t.deletedAt = new Date().toISOString(); return { action: "delete" }; }); }
   };
 
   // ---------- 운영 모드 ----------
@@ -140,10 +167,12 @@
     patrolCodeSet(code) { return this._rpc("sp_patrol_code_set", { p_new: code }); },
     tbmAdd(data, photo) { return this._rpc("sp_tbm_add", { p: data, p_photo: photo }); },
     tbms(from, to) { return this._rpc("sp_tbm_list", { p_from: from, p_to: to }); },
-    tbm(id) { return this._rpc("sp_tbm_get", { p_id: id }); }
+    tbm(id) { return this._rpc("sp_tbm_get", { p_id: id }); },
+    tbmUpdate(id, rev, p, reason) { return this._rpc("sp_tbm_update", { p_id: id, p_rev: rev, p, p_reason: reason }); },
+    tbmDelete(id, reason) { return this._rpc("sp_tbm_delete", { p_id: id, p_reason: reason }); }
   };
 
-  // 운영 기록은 지울 수 없으므로, 이 PC(localhost)에서 열면 DB가 설정돼 있어도 시험 모드로 시작합니다.
+  // 운영 DB에는 한 번 저장한 기록이 계속 남으므로, 이 PC(localhost)에서 열면 DB가 설정돼 있어도 시험 모드로 시작합니다.
   // 주소 끝에 ?demo=1 (시험) 또는 ?demo=0 (운영)을 붙이면 그 탭에서 바꿔 쓸 수 있습니다.
   const asked = new URLSearchParams(location.search).get("demo");
   if (asked === "1" || asked === "0") sessionStorage.setItem("sp_demo", asked);
@@ -151,4 +180,5 @@
   const demo = (sessionStorage.getItem("sp_demo") ?? (local ? "1" : "0")) === "1";
   window.Store = !demo && CFG.supabaseUrl && CFG.supabaseAnonKey ? Live : Demo;
   Store.canEdit = (role) => EDITORS.includes(role);
+  Store.canFixTbm = (role) => role === "master";   // 화면 표시용. 실제 권한은 DB 함수가 확인합니다
 })();

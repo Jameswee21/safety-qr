@@ -13,7 +13,8 @@
 --    TBM 등록                  : 누구나 (TBM 이 켜진 장소에 한해)
 --    순찰·TBM 기록 열람        : 마스터 · 안전보건 담당 · 시설팀장
 --    장소 수정, 순찰 코드 변경 : 마스터 · 안전보건 담당
---    기록 수정·삭제            : 앱에서는 아무도 할 수 없음
+--    TBM 기록 수정·삭제        : 마스터 (고치기 전 내용과 사유가 남고, 삭제한 기록도 DB에는 보관)
+--    순찰 기록 수정·삭제       : 앱에서는 아무도 할 수 없음
 --    백업 계정(role=backup)    : 백업 함수로 열람만
 -- ============================================================================
 begin;
@@ -54,6 +55,9 @@ create table if not exists public.sp_tbms (
   photo       text
 );
 create index if not exists sp_tbms_at on public.sp_tbms (at desc);
+-- 수정·삭제 이력 [{at, action, reason, before}]. 삭제한 기록은 지우지 않고 deleted_at 만 채워 화면에서 숨깁니다.
+alter table public.sp_tbms add column if not exists history    jsonb not null default '[]';
+alter table public.sp_tbms add column if not exists deleted_at timestamptz;
 
 create table if not exists public.sp_settings (
   id           int primary key default 1 check (id = 1),
@@ -235,7 +239,8 @@ begin
             'company', t.company, 'leader', t.leader, 'headcount', t.headcount,
             'workTypes', t.data -> 'workTypes', 'keyRisk', t.data -> 'keyRisk') order by t.at desc), '[]'::jsonb)
           from   public.sp_tbms t
-          where  t.at >= (p_from::timestamp at time zone 'Asia/Seoul')
+          where  t.deleted_at is null
+          and    t.at >= (p_from::timestamp at time zone 'Asia/Seoul')
           and    t.at <  ((p_to + 1)::timestamp at time zone 'Asia/Seoul'));
 end $$;
 
@@ -243,8 +248,115 @@ create or replace function public.sp_tbm_get(p_id uuid) returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
 begin
   if public.sp_role() = '' then raise exception '로그인이 필요합니다' using errcode = '42501'; end if;
-  return (select t.data || jsonb_build_object('id', t.id, 'at', t.at, 'placeName', t.place_name, 'photo', t.photo)
-          from public.sp_tbms t where t.id = p_id);
+  return (select t.data || jsonb_build_object('id', t.id, 'at', t.at, 'placeName', t.place_name, 'photo', t.photo,
+            'rev', jsonb_array_length(t.history),
+            'edits', (select coalesce(jsonb_agg(jsonb_build_object('at', e.v -> 'at', 'reason', e.v -> 'reason',
+                               'fields', (select jsonb_agg(k) from jsonb_object_keys(e.v -> 'before') k)) order by e.o), '[]'::jsonb)
+                      from jsonb_array_elements(t.history) with ordinality e(v, o)))
+          from public.sp_tbms t where t.id = p_id and t.deleted_at is null);
+end $$;
+
+-- 마스터의 수정. 실시 일시·작업 종류·위험요인·서명·사진은 바꿀 수 없고, 고치기 전 값이 이력에 남습니다.
+-- p.attendees 는 [{i: 원래 순번(0부터), name}] 입니다. 뺀 사람만 사라지고 서명은 원래 것을 그대로 씁니다.
+create or replace function public.sp_tbm_update(p_id uuid, p_rev int, p jsonb, p_reason text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_row    public.sp_tbms;
+  v_new    jsonb;
+  v_before jsonb;
+  v_old    jsonb;
+  v_list   jsonb;
+  v_place  text;
+  v_n      int;
+  k        text;
+begin
+  if public.sp_role() <> 'master' then
+    raise exception 'TBM 기록은 마스터만 수정할 수 있습니다' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_reason, ''))) not between 1 and 200 then raise exception '수정 사유를 1~200자로 입력해 주세요'; end if;
+  if jsonb_typeof(p) is distinct from 'object' then raise exception '수정할 내용이 없습니다'; end if;
+
+  select * into v_row from public.sp_tbms t where t.id = p_id and t.deleted_at is null for update;
+  if not found then raise exception 'TBM 기록을 찾을 수 없습니다'; end if;
+  if p_rev is distinct from jsonb_array_length(v_row.history) then
+    raise exception '그사이 다른 곳에서 고친 기록입니다. 일지를 다시 열어 주세요';
+  end if;
+  if length(btrim(coalesce(p ->> 'title', '')))  not between 1 and 100
+     or length(btrim(coalesce(p ->> 'leader', ''))) not between 1 and 30
+     or length(btrim(coalesce(p ->> 'company', ''))) > 60 then
+    raise exception '작업명과 TBM 리더를 확인해 주세요';
+  end if;
+  if length(coalesce(p ->> 'work', '')) > 1000 or length(coalesce(p ->> 'note', '')) > 1000
+     or length(coalesce(p ->> 'keyRisk', '')) > 200 then
+    raise exception '내용이 너무 깁니다';
+  end if;
+
+  v_place := v_row.place_name;
+  if p ->> 'place' is distinct from v_row.place_code then
+    select x.data ->> 'name' into v_place from public.sp_places x
+    where  x.code = p ->> 'place' and coalesce((x.data ->> 'tbm')::boolean, false);
+    if not found then raise exception 'TBM 대상 장소가 아닙니다'; end if;
+  end if;
+
+  v_new := jsonb_build_object('place', p ->> 'place', 'title', btrim(p ->> 'title'), 'company', btrim(coalesce(p ->> 'company', '')),
+    'leader', btrim(p ->> 'leader'), 'work', btrim(coalesce(p ->> 'work', '')), 'note', btrim(coalesce(p ->> 'note', '')),
+    'keyRisk', coalesce(p ->> 'keyRisk', ''));
+
+  -- 참석자: 이름 고치기와 빼기만 됩니다.
+  v_old := v_row.data -> 'attendees';
+  if jsonb_typeof(p -> 'attendees') is distinct from 'array' then raise exception '참석자가 없습니다'; end if;
+  v_n := jsonb_array_length(p -> 'attendees');
+  if v_n < 1 then raise exception '참석자는 한 명 이상 있어야 합니다'; end if;
+  if (select count(distinct (a ->> 'i')::int) <> v_n
+          or bool_or(coalesce((a ->> 'i')::int, -1) not between 0 and jsonb_array_length(v_old) - 1)
+          or bool_or(length(btrim(coalesce(a ->> 'name', ''))) not between 1 and 30)
+      from jsonb_array_elements(p -> 'attendees') a) then
+    raise exception '참석자 이름을 확인해 주세요';
+  end if;
+  select jsonb_agg((v_old -> (a ->> 'i')::int) || jsonb_build_object('name', btrim(a ->> 'name')) order by (a ->> 'i')::int)
+  into   v_list from jsonb_array_elements(p -> 'attendees') a;
+  v_new := v_new || jsonb_build_object('attendees', v_list);
+
+  -- 보호구·작업 전 확인: 항목은 그대로 두고 확인 표시만 바꿉니다. p.ppe, p.checks 는 [true, false, …] 입니다.
+  foreach k in array array['ppe', 'checks'] loop
+    v_old := v_row.data -> k;
+    continue when jsonb_typeof(v_old) is distinct from 'array';
+    if jsonb_typeof(p -> k) is distinct from 'array' or jsonb_array_length(p -> k) <> jsonb_array_length(v_old) then
+      raise exception '확인 항목이 원래 기록과 맞지 않습니다. 일지를 다시 열어 주세요';
+    end if;
+    select coalesce(jsonb_agg(e.v || jsonb_build_object('ok', coalesce((p -> k ->> (e.o - 1)::int)::boolean, false)) order by e.o), '[]'::jsonb)
+    into   v_list from jsonb_array_elements(v_old) with ordinality e(v, o);
+    v_new := v_new || jsonb_build_object(k, v_list);
+  end loop;
+
+  select jsonb_object_agg(n.key, v_row.data -> n.key) into v_before
+  from   jsonb_each(v_new) n
+  where  v_row.data -> n.key is distinct from n.value
+  and    not (n.value = '""'::jsonb and coalesce(v_row.data ->> n.key, '') = '');
+  if v_before is null then raise exception '바뀐 내용이 없습니다'; end if;
+  if v_before ? 'place' then v_before := v_before || jsonb_build_object('placeName', v_row.place_name); end if;
+
+  update public.sp_tbms t
+  set    place_code = v_new ->> 'place', place_name = v_place, title = v_new ->> 'title', company = v_new ->> 'company',
+         leader = v_new ->> 'leader', headcount = v_n, data = t.data || v_new,
+         history = t.history || jsonb_build_array(jsonb_build_object('at', now(), 'action', 'edit', 'reason', btrim(p_reason), 'before', v_before))
+  where  t.id = p_id;
+  return jsonb_build_object('id', p_id, 'rev', p_rev + 1);
+end $$;
+
+-- 마스터의 삭제. 화면에서만 사라지고 DB와 백업에는 남습니다.
+create or replace function public.sp_tbm_delete(p_id uuid, p_reason text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if public.sp_role() <> 'master' then
+    raise exception 'TBM 기록은 마스터만 삭제할 수 있습니다' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_reason, ''))) not between 1 and 200 then raise exception '삭제 사유를 1~200자로 입력해 주세요'; end if;
+  update public.sp_tbms t
+  set    deleted_at = now(),
+         history = t.history || jsonb_build_array(jsonb_build_object('at', now(), 'action', 'delete', 'reason', btrim(p_reason)))
+  where  t.id = p_id and t.deleted_at is null;
+  if not found then raise exception 'TBM 기록을 찾을 수 없습니다'; end if;
 end $$;
 
 -- ---------- 백업 (읽기만) ----------
@@ -271,7 +383,7 @@ begin
     select count(*) into v_total from public.sp_tbms;
     select jsonb_agg(to_jsonb(x)) into v_rows
     from (select t.id, t.at, t.place_code, t.place_name, t.title, t.company, t.leader, t.headcount, t.data,
-                 t.photo is not null as has_photo
+                 t.history, t.deleted_at, t.photo is not null as has_photo
           from public.sp_tbms t order by t.at, t.id offset p_offset limit p_limit) x;
   else
     raise exception '백업 대상이 아닙니다';
@@ -295,6 +407,7 @@ revoke execute on function
   public.sp_patrol_finish(uuid, text, jsonb, text), public.sp_patrol_list(date, date),
   public.sp_patrol_code_set(text), public.sp_tbm_add(jsonb, text),
   public.sp_tbm_list(date, date), public.sp_tbm_get(uuid),
+  public.sp_tbm_update(uuid, int, jsonb, text), public.sp_tbm_delete(uuid, text),
   public.sp_backup(text, int, int), public.sp_backup_photo(uuid)
 from public, anon, authenticated;
 grant execute on function
@@ -304,6 +417,7 @@ to anon, authenticated;
 grant execute on function
   public.sp_place_save(text, jsonb), public.sp_patrol_list(date, date), public.sp_patrol_code_set(text),
   public.sp_tbm_list(date, date), public.sp_tbm_get(uuid),
+  public.sp_tbm_update(uuid, int, jsonb, text), public.sp_tbm_delete(uuid, text),
   public.sp_backup(text, int, int), public.sp_backup_photo(uuid)
 to authenticated;
 
@@ -322,6 +436,6 @@ select '로그인 없이 쓰는 함수 5개', case when count(*) = 5 then '정�
 from   pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where  n.nspname = 'public' and p.proname like 'sp\_%' and has_function_privilege('anon', p.oid, 'execute')
 union all
-select '로그인 후 쓰는 함수 12개', case when count(*) = 12 then '정상' else '확인 필요' end
+select '로그인 후 쓰는 함수 14개', case when count(*) = 14 then '정상' else '확인 필요' end
 from   pg_proc p join pg_namespace n on n.oid = p.pronamespace
 where  n.nspname = 'public' and p.proname like 'sp\_%' and has_function_privilege('authenticated', p.oid, 'execute');

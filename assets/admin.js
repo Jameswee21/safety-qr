@@ -101,12 +101,15 @@
 
   // ---------- TBM ----------
   const workNames = (ids) => (ids || []).map((id) => (TBM_WORKS.find((w) => w.id === id) || { name: id }).name).join(", ");
-  function tbmTab() {
+  let tbmDays = null;   // 일지를 보고 돌아와도 고른 기간을 유지합니다
+  function tbmTab(msg) {
     const out = h("div", { class: "stack" });
     let rows = [];
     const r = range(run);
+    if (tbmDays) [r.from.value, r.to.value] = tbmDays;
     function run() {
       if (!r.ok()) { out.replaceChildren(badRange()); return; }
+      tbmDays = [r.from.value, r.to.value];
       fill(out, async () => {
         rows = await Store.tbms(r.from.value, r.to.value);
         if (!rows.length) return h("p", { class: "empty" }, "이 기간에 TBM 기록이 없습니다.");
@@ -114,15 +117,77 @@
           h("td", {}, h("button", { type: "button", class: "btn line small", onclick: () => detail(x.id) }, "일지 보기")))))];
       });
     }
-    function detail(id) {
-      const box = h("div");
-      panel.replaceChildren(h("div", { class: "row no-print" }, h("button", { type: "button", class: "btn line small", onclick: tbmTab }, "목록으로"), h("button", { type: "button", class: "btn small", onclick: () => print() }, "인쇄·PDF 저장")), box);
-      fill(box, async () => { const t = await Store.tbm(id); return t ? tbmReport(t) : h("p", { class: "empty" }, "일지를 찾을 수 없습니다."); });
-    }
-    panel.replaceChildren(h("div", { class: "bar" }, h("label", { class: "f" }, "시작일", r.from), h("label", { class: "f" }, "종료일", r.to),
+    panel.replaceChildren(...[typeof msg === "string" && h("p", { class: "msg ok", role: "status" }, msg), h("div", { class: "bar" }, h("label", { class: "f" }, "시작일", r.from), h("label", { class: "f" }, "종료일", r.to),
       h("button", { type: "button", class: "btn line small", onclick: () => csv(`TBM기록_${r.from.value}_${r.to.value}.csv`, ["실시일시", "장소", "작업명", "업체", "리더", "참석인원", "작업종류", "중점위험요인"],
-        rows.map((x) => [fmtFull(x.at), x.placeName, x.title, x.company, x.leader, x.headcount, workNames(x.workTypes), x.keyRisk])) }, "엑셀용 파일 받기")), out);
+        rows.map((x) => [fmtFull(x.at), x.placeName, x.title, x.company, x.leader, x.headcount, workNames(x.workTypes), x.keyRisk])) }, "엑셀용 파일 받기")), out].filter(Boolean));
     run();
+  }
+
+  function detail(id, msg) {
+    const box = h("div", { class: "stack" }), tools = h("div", { class: "row" });
+    panel.replaceChildren(...[h("div", { class: "row no-print" }, h("button", { type: "button", class: "btn line small", onclick: () => tbmTab() }, "목록으로"), h("button", { type: "button", class: "btn small", onclick: () => print() }, "인쇄·PDF 저장"), tools),
+      msg && h("p", { class: "msg ok no-print", role: "status" }, msg), box].filter(Boolean));
+    fill(box, async () => {
+      const t = await Store.tbm(id);
+      if (!t) return h("p", { class: "empty" }, "일지를 찾을 수 없습니다.");
+      if (Store.canFixTbm(role)) tools.replaceChildren(h("button", { type: "button", class: "btn line small", onclick: () => tbmEdit(t) }, "수정"),
+        h("button", { type: "button", class: "btn red small", onclick: () => tbmRemove(t) }, "삭제"));
+      return tbmReport(t);
+    });
+    scrollTo(0, 0);
+  }
+
+  // 수정·삭제 공통: 사유를 받고 저장합니다. 마스터에게만 버튼이 보이고 DB에서도 다시 확인합니다.
+  function reasonForm(t, title, body, label, cls, hint, job) {
+    ticket++;
+    const reason = h("input", { type: "text", maxlength: "200", placeholder: hint });
+    const err = h("div"), btn = h("button", { class: "btn " + cls }, label);
+    panel.replaceChildren(h("form", { class: "stack", onsubmit: async (e) => {
+      e.preventDefault();
+      if (!reason.value.trim()) { err.replaceChildren(h("p", { class: "msg bad", role: "alert" }, "사유를 입력해 주세요.")); reason.focus(); return; }
+      btn.disabled = true;
+      try { await job(reason.value.trim()); scrollTo(0, 0); }
+      catch (x) { handle(x, () => { err.replaceChildren(errorBox(x)); btn.disabled = false; }); }
+    } }, h("h2", {}, title), body, h("div", { class: "card" }, h("label", { class: "f" }, "사유", h("small", {}, "이력에 남습니다"), reason)), err,
+      h("div", { class: "nav" }, h("button", { type: "button", class: "btn line", onclick: () => detail(t.id) }, "취소"), btn)));
+    scrollTo(0, 0);
+  }
+
+  function tbmRemove(t) {
+    reasonForm(t, "TBM 기록 삭제", h("div", { class: "card" },
+      h("p", {}, h("b", {}, t.title), h("span", { class: "muted", style: "display:block" }, `${fmtFull(t.at)} / ${t.placeName} / 참석자 ${t.attendees.length}명`)),
+      h("p", { class: "msg bad" }, "삭제하면 목록과 일지에서 사라지고, 이 화면에서는 되돌릴 수 없습니다. 원본은 증빙을 위해 DB와 백업에 남습니다.")),
+      "삭제", "red", "예) 시험 삼아 등록함", async (why) => { await Store.tbmDelete(t.id, why); tbmTab(`‘${t.title}’ 기록을 삭제했습니다.`); });
+  }
+
+  function tbmEdit(t) {
+    const p = { place: t.place, title: t.title, company: t.company || "", leader: t.leader, work: t.work || "", note: t.note || "", keyRisk: t.keyRisk || "",
+      ppe: (t.ppe || []).map((c) => !!c.ok), checks: (t.checks || []).map((c) => !!c.ok), attendees: t.attendees.map((a, i) => ({ i, name: a.name })) };
+    const text = (label, key, max) => h("label", { class: "f" }, label, h("input", { type: "text", value: p[key], maxlength: String(max), oninput: (e) => { p[key] = e.target.value; } }));
+    const area = (label, key) => { const x = h("textarea", { maxlength: "1000", oninput: (e) => { p[key] = e.target.value; } }); x.value = p[key]; return h("label", { class: "f" }, label, x); };
+    const pick = (label, key, options) => h("label", { class: "f" }, label, h("select", { onchange: (e) => { p[key] = e.target.value; } }, options.map(([v, name]) => h("option", { value: v, selected: v === p[key] }, name))));
+    const marks = (label, key) => h("fieldset", {}, h("legend", {}, label), h("div", { class: "two" }, (t[key] || []).map((c, i) =>
+      h("label", { class: "c" }, h("input", { type: "checkbox", checked: p[key][i], onchange: (e) => { p[key][i] = e.target.checked; } }), c.t))));
+    const sites = places.filter((x) => x.tbm && x.code !== t.place).map((x) => [x.code, x.name]);
+    const risks = [...new Set([p.keyRisk, ...(t.risks || []).map((r) => r.t)])].map((x) => [x, x || "선택 안 함"]);
+    const people = h("div");
+    const drawPeople = () => people.replaceChildren(...p.attendees.map((a) => h("div", { class: "person" },
+      h("input", { type: "text", value: a.name, maxlength: "30", "aria-label": "참석자 이름", oninput: (e) => { a.name = e.target.value; } }), sigSvg(t.attendees[a.i].sig),
+      h("button", { type: "button", class: "link", disabled: p.attendees.length < 2, "aria-label": a.name + " 빼기", onclick: () => { p.attendees = p.attendees.filter((x) => x !== a); drawPeople(); } }, "빼기"))));
+    drawPeople();
+    reasonForm(t, "TBM 기록 수정", [
+      h("p", { class: "msg info" }, "실시 일시, 작업 종류, 위험요인과 대책, 서명, 사진은 당시 기록이라 고칠 수 없습니다. 고치기 전 내용은 DB에 남고, 수정 일시와 사유가 일지에 표시됩니다."),
+      h("div", { class: "card" }, h("div", { class: "two" }, text("작업명", "title", 100), pick("장소", "place", [[t.place, t.placeName], ...sites]), text("업체 또는 부서", "company", 60), text("TBM 리더", "leader", 30), pick("중점 위험요인", "keyRisk", risks)),
+        area("작업 내용", "work"), area("건의·특이사항", "note")),
+      marks("보호구", "ppe"), marks("작업 전 확인", "checks"),
+      h("fieldset", {}, h("legend", {}, "참석자"), h("p", { class: "muted" }, "이름을 고치거나 뺄 수 있습니다. 서명이 필요하므로 새로 추가할 수는 없습니다."), people)],
+      "수정 저장", "", "예) 업체명 오타 수정", async (why) => {
+        const s = (x) => x.trim();
+        if (!s(p.title) || !s(p.leader)) throw new Error("작업명과 TBM 리더를 입력해 주세요.");
+        if (p.attendees.some((a) => !s(a.name))) throw new Error("이름이 비어 있는 참석자가 있습니다.");
+        await Store.tbmUpdate(t.id, t.rev, { ...p, title: s(p.title), company: s(p.company), leader: s(p.leader), work: s(p.work), note: s(p.note), attendees: p.attendees.map((a) => ({ i: a.i, name: s(a.name) })) }, why);
+        detail(t.id, "수정했습니다.");
+      });
   }
 
   // ---------- 장소 ----------
