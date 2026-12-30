@@ -149,6 +149,7 @@
     note.value = d.note;
     return [h("h1", {}, "작업 전에 확인하세요"),
       h("p", { class: "muted" }, "실제로 확인한 것만 체크하세요. 체크하지 않은 항목은 일지에 ‘미확인’으로 남습니다."),
+      h("p", { class: "muted" }, "출력해서 가져가려면 비워 두세요. 현장에서 표시할 수 있게 빈 네모로 인쇄됩니다."),
       h("div", { class: "card" }, h("h2", {}, "보호구 착용"), h("div", {}, box(d.ppe))),
       h("div", { class: "card" }, h("h2", {}, "작업 전 확인"), h("div", {}, box(d.checks))),
       h("div", { class: "card" }, h("label", { class: "f" }, "건의·특이사항", h("small", {}, "선택 입력"), note))];
@@ -179,6 +180,8 @@
     drawPhoto();
     const missing = [...d.ppe, ...d.checks].filter((c) => !c.ok).length;
     return [h("h1", {}, "참석자 서명을 받으세요"),
+      paperCard(),
+      h("h2", {}, "이 화면에서 서명받기"),
       missing > 0 && h("p", { class: "msg bad" }, `확인하지 않은 항목이 ${missing}개 있습니다. 그대로 저장하면 ‘미확인’으로 남습니다.`),
       h("div", { class: "msg info" }, h("p", {}, "중점 위험요인: ", h("b", {}, d.keyRisk))),
       h("div", { class: "card" }, h("h2", {}, `참석자 ${d.attendees.length}명`),
@@ -221,15 +224,37 @@
     return out;
   }
 
+  const content = () => ({
+    place: d.place, title: d.title.trim(), company: d.company.trim(), leader: d.leader.trim(), work: d.work.trim(), workTypes: d.workTypes,
+    keyRisk: d.keyRisk, risks: d.risks.filter((r) => r.use).map(({ t, lv, p }) => ({ t, lv, p })), ppe: d.ppe, checks: d.checks, note: d.note.trim(), attendees: d.attendees
+  });
+
+  // 종이로 서명받을 때 쓰는 한글 파일. 참석자 칸은 비워 둡니다.
+  function paperCard() {
+    const count = h("select", {}, [10, 20, 30, 40].map((n) => h("option", { value: String(n), selected: n === 20 }, `${n}명`)));
+    const out = h("div", { role: "status" });
+    return h("div", { class: "card" }, h("h2", {}, "출력해서 종이로 서명받기"),
+      h("p", {}, "입력한 내용으로 한글 파일을 만듭니다. 일시와 참석자 이름·서명 칸은 비어 있어 현장에서 손으로 쓰면 됩니다."),
+      h("label", { class: "f" }, "서명 칸 수", count),
+      h("button", { type: "button", class: "btn", id: "hwpx", onclick: () => {
+        try {
+          const t = { ...content(), placeName: (places.find((x) => x.code === d.place) || {}).name || "" };
+          const name = TbmHwpx.fileName(t), url = URL.createObjectURL(TbmHwpx.build(t, Number(count.value)));
+          const a = h("a", { href: url, download: name });
+          document.body.append(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+          out.replaceChildren(h("p", { class: "msg ok" }, `한글 파일을 내려받았습니다: ${name}`));
+        } catch (e) { out.replaceChildren(h("p", { class: "msg bad" }, "한글 파일을 만들지 못했습니다. 새로고침한 뒤 ‘이어서 작성’을 눌러 다시 시도해 주세요.")); console.error(e); }
+      } }, "한글 파일 받기"), out,
+      h("p", { class: "muted" }, "종이로 서명받은 TBM은 이 앱의 TBM 기록에 남지 않습니다. 서명한 종이를 보관해 주세요."));
+  }
+
   async function submit() {
     if (pendingSign()) return;
     if (!d.attendees.length) return draw("참석자를 한 명 이상 추가해 주세요.");
     const btn = $("#submit");
     btn.disabled = true; btn.textContent = "저장하고 있습니다…";
-    const data = {
-      place: d.place, title: d.title.trim(), company: d.company.trim(), leader: d.leader.trim(), work: d.work.trim(), workTypes: d.workTypes,
-      keyRisk: d.keyRisk, risks: d.risks.filter((r) => r.use).map(({ t, lv, p }) => ({ t, lv, p })), ppe: d.ppe, checks: d.checks, note: d.note.trim(), attendees: d.attendees
-    };
+    const data = content();
     try {
       const saved = await Store.tbmAdd(data, d.photo);
       const full = { ...data, ...saved, photo: d.photo };
